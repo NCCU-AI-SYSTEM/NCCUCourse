@@ -1,56 +1,57 @@
 # NCCUCourse
-A set of NCCU Course tools, base on python3
 
-## Environment
-- Python 3.9^
+Crawler for NCCU course data. It fetches a semester's courses and syllabi from
+the NCCU course API and syllabus pages and writes them to SQLite, which
+[CourseDataPrep](https://github.com/NCCU-AI-SYSTEM/CourseDataPrep) turns into
+the search data of the course assistant.
 
-## Installation
-```sh
-pip3 install -r requirement.txt
-```
+A Chinese guide covering coverage, setup, the common command and known issues is in
+[docs/README.md](docs/README.md). Flags, endpoints, semester sources and table
+schemas are in [SPECS.md](SPECS.md).
 
 ## Setup
-As a NCCU student, you have your iNCCU account. Please create a `.env` file and give following informations.
-```
-STUDENTID=*********
-STUDENTPWD=*****
 
-GOOGLE_APPLICATION_CREDENTIALS=.google.auth
-OPENSSL_CONF=openssl.conf
+Python >= 3.12 and [uv](https://github.com/astral-sh/uv). Dependencies come from
+`pyproject.toml` and `uv.lock`; `requirement.txt` is an old list that misses
+`pyyaml`, `odfpy` and `pdfplumber`.
+
+```sh
+uv sync
 ```
 
-Semester settings are in `config.yaml`, not `.env`. Set the semester you want to crawl:
+Semester settings are in `config.yaml`, not `.env`:
 
 ```yaml
 target:
-  year: "114"
-  semester: "2"
+  year: "115"
+  semester: "1"
 ```
 
-Each section in that file says which code reads it. The CSV/PDF semester lists are
-derived from `data/`, so adding a file is enough — no config change needed.
+Each section in that file says which code reads it. The `.ods`, CSV and PDF
+semester lists are derived from `data/`, so adding a file is enough.
 
-If your google credential is store else where, please modify `.env` file.
-Be aware of your credential when using git!!
+Only `--teacher` logs in, and it empties the account's iNCCU course tracking
+list without restoring it (see [SPECS.md](SPECS.md)). For it, create `.env` with
+your account and never commit it:
 
-## Execution
+```
+STUDENTID=*********
+STUDENTPWD=*****
+```
+
+## Run
+
 ```sh
-python main.py
+# courses of the target semester only, no login needed
+OPENSSL_CONF=openssl.conf uv run python main.py --course --fast --db 1151.db
 ```
 
-If you encounter in ssl error, please use `openssl.conf` as your connection configuration file.
-Yout entry point will be
+`OPENSSL_CONF=openssl.conf` works around SSL errors from the NCCU servers.
+Other flags are `--teacher` (needs `.env`), `--rate` and `--result`; see
+[SPECS.md](SPECS.md). `--db` defaults to `<target>.db`.
 
-```sh
-OPENSSL_CONF=openssl.conf python main.py
-```
-
-You can use the following script to download a specific 114-2 for example (`.env`'s "YEAR=114", "SEM=2")
-
-```bash
-OPENSSL_CONF=openssl.conf python main.py --course --fast --teacher --rate --result --db 1142.db
-```
-
+Hand the `.db` to CourseDataPrep:
+`uv run python -m prep.release build --source 1151.db`.
 
 ## License
 

@@ -56,9 +56,9 @@ target:
 # Read by : config.CRAWL_SEMESTERS  (main.py `allSemesters`)
 # Used by :
 #   main.py --course     every semester in this list, unless --fast
-#   main.py --teacher    every teacher x every semester in this list
+#   main.py --rate       every teacher x every semester in this list
 #
-# Cost: --teacher is O(teachers x semesters). Each entry added here is one more
+# Cost: --rate is O(teachers x semesters). Each entry added here is one more
 # full pass over every teacher.
 crawl:
   semesters:
