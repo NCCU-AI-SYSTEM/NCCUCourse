@@ -1,148 +1,197 @@
 # NCCU Course Crawler - Flag & API Specification
 
-## Environment Variables (`.env`)
+Reference for `main.py`'s flags, the helper scripts, and the SQLite tables they
+write. Checked against the code on 2026/12/06 (`main` at `53fa92af`). For setup
+and the common command see [README.md](README.md); for a Chinese overview see
+[docs/README.md](docs/README.md).
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `YEAR` | Academic year (last 3 digits) | `114` |
-| `SEM` | Semester (1 or 2) | `2` |
-| `STUDENTID` | NCCU student ID | `111xxxxxx` |
-| `STUDENTPWD` | NCCU student password | `xxxxxx` |
+## Settings
 
-**Computed:**
-- `YEAR_SEM` = `YEAR` + `SEM` = `"1142"` (current semester)
+Semesters come from [`config.yaml`](config.yaml), read by `config.py`. Each
+section of that file names the code that reads it.
 
----
+| Setting | Value now | Used for |
+|---|---|---|
+| `target` (`config.YEAR`, `SEM`, `YEAR_SEM`) | `115`, `1`, `1151` | the semester being worked on: `--fast`, `--teacher`, the reconcile step, `backfill_syllabus.py`, `fetch_remain.py`, the default `--db` name |
+| `crawl.semesters` (`config.CRAWL_SEMESTERS`, `main.py`'s `allSemesters`) | `1011` … `1151`, 29 semesters | `--course` without `--fast`, and `--rate` |
+| `remain.semester` (`config.REMAIN_SEMESTER`) | `1151` | the `yearsem` that `fetch_remain.py` writes into `RESULT` |
 
-## Flags Overview
+`config.py` refuses to load when `target` is not in `crawl.semesters`.
+
+Three semester lists are not settings. `config.py` derives them by scanning
+`data/`, so adding a file is enough:
+
+| Function | Files | Read by |
+|---|---|---|
+| `course_list_semesters()` | `data/course_list/<sem>.ods` (registrar's course list) | the reconcile step of `--course` |
+| `course_result_semesters()` | `data/course_result/<sem>CourseResult.csv` | `--result` (`constant.COURSERESULT_YEARSEM`) |
+| `pe_ge_semesters()` | `data/course_result/<sem>_pe_ge.pdf` | `import_pe_ge_results.py` |
+
+`.env` holds only `STUDENTID` and `STUDENTPWD` (read in `constant.py`), needed
+by `--teacher`.
+
+All HTTP GETs go through `fetcher.get`: 3 retries with backoff (0 s, 2 s, 4 s)
+and a timeout. The loops sleep 0.1 to 0.2 s between requests.
+
+## Flags
 
 ### `--course`
 
-Fetches course catalog/syllabus data from NCCU API.
+Fetches the course catalog and syllabi into `COURSE`.
 
 | Aspect | Details |
-|--------|---------|
-| **API Endpoints** | 1. `https://qrysub.nccu.edu.tw/assets/api/unit.json` (department list)<br>2. `https://es.nccu.edu.tw/course/zh-TW/:sem={sem} :dp1={dp1} :dp2={dp2} :dp3={dp3}` (course list)<br>3. `http://es.nccu.edu.tw/course/zh-TW/{courseId}/` (course details)<br>4. `http://es.nccu.edu.tw/course/en/{courseId}/` (English details)<br>5. `{teaSchmUrl}` from course data (syllabus HTML) |
-| **Semesters Affected** | `allSemesters` = `1011` to `1142` (`len(allSemesters)` = 39 semesters)<br>With `--fast`: **only last semester** (`1142`)<br>Without `--fast`: **all semesters in `allSemesters`** |
-| **Departments** | Iterates through all `dp1/dp2/dp3` combinations from unit.json |
-| **Database Table** | `COURSE` |
-| **Data Stored** | Course name, English name, teacher, credits, time, classroom, department codes (dp1/dp2/dp3), syllabus/description, objectives, etc. |
+|---|---|
+| Semesters | `target` only with `--fast`; otherwise every semester in `crawl.semesters` |
+| Category list | `https://qrysub.nccu.edu.tw/assets/api/unit.json`; on failure the local `data/unit.json` |
+| Course list | `https://es.nccu.edu.tw/course/zh-TW/:sem={sem} :dp1={dp1} :dp2={dp2} :dp3={dp3}`, levels left out when empty |
+| Course details | `http://es.nccu.edu.tw/course/zh-TW/{courseId} /` and `http://es.nccu.edu.tw/course/en/{courseId} /` |
+| Syllabus | the course's `teaSchmUrl` (`fetchDescription.py`) |
 
----
+Order of queries. For each semester, every leaf `(dp1, dp2, dp3)` first, then
+after each `(dp1, dp2)` subtree that pair with no `dp3`, after each `dp1` that
+level alone, and finally the semester with no category. A broader query only
+adds courses that none of its own narrower queries stored, so a course listed
+under two branches keeps both rows. A leaf query that returns 500 or more rows
+is logged as an error, because the API caps results; none of that leaf's rows
+are stored, and the roll-up query above it picks them up.
+
+Reconcile. For `target`, when `data/course_list/<target>.ods` exists, courses
+in that list but not in the database are fetched by id and stored with empty
+`dp1`/`dp2`/`dp3`. On 115-1 this brought coverage to 2,925 courses (commit
+`d8dcbf70`).
+
+Syllabus sections. Seven English headings map to fixed columns:
+
+| Heading | Column |
+|---|---|
+| Course Description | `syllabus` |
+| Course Objectives & Learning Outcomes | `objective` |
+| Course Schedule & Requirements | `schedule` |
+| Teaching Approach | `teaching_approach` |
+| Evaluation Criteria | `evaluation` |
+| Textbook & References | `textbook` |
+| Course Policies on the Use of Generative AI Tools | `ai_policy` |
+
+Any other heading becomes a `detail_<slug>` column, created on the fly
+(`DB.ensureCourseColumns`); the slug is lowercase ASCII letters, digits and
+underscores. A course whose `teaSchmUrl` points to NCCU's placeholder page
+`emptyforqry.htm` has no syllabus at NCCU; it is not fetched, and the run prints
+how many there were (72 on 115-1, commit `36c41140`).
 
 ### `--teacher`
 
-Fetches teacher IDs using NCCU's course tracking system.
+Fetches teacher ids into `TEACHER`. Needs `.env`.
+
+> [!WARNING]
+> `--teacher` empties the iNCCU course tracking list of the account in `.env`
+> (`main.py`, Pre-deleting) and removes the courses it added at the end.
+> Courses tracked before the run are not restored. Use an account whose
+> tracking list you do not need, or note the list down first.
 
 | Aspect | Details |
-|--------|---------|
-| **API Endpoints** | 1. `TRACE_API` - Add/Delete/Get track list (`es.nccu.edu.tw/tracing/`)<br>2. Teacher page URLs from course data |
-| **Source Courses** | From `COURSE` table filtered by current semester (`YEAR` + `SEM`) |
-| **Teacher IDs From** | Parsed from `teaStatUrl` in course data:<br>- `https://newdoc.nccu.edu.tw/teaschm/{year_sem}/statisticAll.jsp-tnum={teacherId}.htm`<br>- `https://newdoc.nccu.edu.tw/teaschm/{year_sem}/set20.jsp` |
-| **Database Table** | `TEACHER` |
-| **Data Stored** | Teacher ID, Teacher Name |
-
-**Requires:** `.env` credentials (`STUDENTID`, `STUDENTPWD`) to use the tracking API.
-
----
+|---|---|
+| Semester | always `target`; `--fast` does not change it |
+| Source courses | `COURSE` rows of `target`, so run `--course` first |
+| How | logs in at `https://es.nccu.edu.tw/person/` with the iNCCU account (`User.py`, `util.get_login_url`), deletes every course on the tracking list, adds every `target` course through `https://es.nccu.edu.tw/tracing/`, then reads each tracked course's `teaStatUrl` (see below), and finally deletes the tracked courses again |
+| `teaStatUrl` | `.../teaschm/{target}/statisticAll.jsp-tnum={id}.htm`: the id is taken from the URL. `.../teaschm/{target}/set20.jsp...` (several teachers): that page is fetched and each row gives a teacher's id. Any other form is skipped |
 
 ### `--rate`
 
-Fetches teaching evaluation ratings for all teachers.
+Fetches teaching evaluation comments into `RATE`. The slowest flag.
 
 | Aspect | Details |
-|--------|---------|
-| **API Endpoints** | 1. `http://newdoc.nccu.edu.tw/teaschm/{semester}/statistic.jsp-tnum={teacherId}.htm`<br>2. `http://newdoc.nccu.edu.tw/teaschm/{semester}/{detailPage}` (individual course rates) |
-| **Semesters Affected** | **`len(allSemesters)`** (always 39 semesters) — `--fast` does NOT affect this! |
-| **Teacher Source** | Merged from:<br>1. `TEACHER` table (newly fetched)<br>2. `old_data/1111_teachers.json`<br>3. `old_data/1112_teachers.json` |
-| **Database Table** | `RATE` |
-| **Data Stored** | Course ID, row index, teacher ID, rating content |
+|---|---|
+| Semesters | every semester in `crawl.semesters`; `--fast` does not change it |
+| Teachers | `TEACHER` table and `old_data/1112_teachers.json`. `old_data/1111_teachers.json` is read too, but the second merge in `main.py` starts again from the `TEACHER` table (`{**newTeacherList, **oldTeacherList}`), so its contents are dropped. This is a bug |
+| Pages | `http://newdoc.nccu.edu.tw/teaschm/{semester}/statistic.jsp-tnum={teacherId}.htm`, then each course's comment page under `http://newdoc.nccu.edu.tw/teaschm/{semester}/` |
 
-**Note:** This is the **slowest** operation as it iterates through ALL semesters for ALL teachers.
-
----
+Courses that already have rows in `RATE` are skipped. `contentEn` is written
+empty: the call to `translateRate.py` (Google Translate) is commented out.
 
 ### `--result`
 
-Fetches course enrollment results from local CSV files.
+Imports enrollment results into `RESULT`.
 
 | Aspect | Details |
-|--------|---------|
-| **Data Source** | Local CSV files in `./data/` (NOT an API) |
-| **Semesters Affected** | `COURSERESULT_YEARSEM` = `["1102", "1111", "1112", "1121"]` (`len(COURSERESULT_YEARSEM)` = 4)<br>**Does NOT include current semester (1142)!** |
-| **CSV Files Required** | `./data/1102CourseResult.csv`<br>`./data/1111CourseResult.csv`<br>`./data/1112CourseResult.csv`<br>`./data/1121CourseResult.csv`<br><br>**NOTE:** These CSV files MUST exist in `./data/` directory for `--result` to work. The code reads from local files, not an API. |
-| **API Called** | `https://es.nccu.edu.tw/course/zh-TW/:sem={sem}%20{courseid}%20/` (to enrich CSV data) |
-| **Database Table** | `RESULT` |
-| **Data Stored** | Semester, course ID, course name, teacher, time, capacity, enrolled count, last enrollment |
+|---|---|
+| Semesters | those with `data/course_result/<sem>CourseResult.csv`; now `1102`, `1111`, `1112`, `1121` |
+| Source | each CSV row gives the course id, limit, enrolled count and last enrollment; name, teacher and time come from `https://es.nccu.edu.tw/course/zh-TW/:sem={sem}%20{courseId}%20/` |
 
----
+### `--db`
 
-## Summary Table
+Output SQLite file. Default `config.DEFAULT_DB`, which is `<target>.db`
+(now `1151.db`).
 
-| Flag | Data Source | # Semesters | Affected by `--fast`? | Requires Auth? |
-|------|-------------|-------------|----------------------|----------------|
-| `--course` | NCCU API | 1 (`--fast`) or `len(allSemesters)` | **YES** | No |
-| `--teacher` | NCCU API + TRACE | 1 (current semester) | **YES** | **YES** |
-| `--rate` | NCCU olddoc | `len(allSemesters)` (always) | **NO** | No |
-| `--result` | Local CSV + NCCU API | `len(COURSERESULT_YEARSEM)` | NO | No |
+### Summary
 
----
+| Flag | Semesters | `--fast` changes it | Login |
+|---|---|---|---|
+| `--course` | `target` with `--fast`, else `crawl.semesters` | yes | no |
+| `--teacher` | `target` | no | yes |
+| `--rate` | `crawl.semesters` | no | no |
+| `--result` | CSV files in `data/course_result/` | no | no |
 
-## Key Constants
+## Helper scripts
 
-### `allSemesters` (main.py:12-41)
-```python
-allSemesters = ["1011", "1012", "1021", ..., "1141", "1142"]
-```
-All 39 semesters from academic year 101 to 114.
+The first three take the database path as their only argument and default to
+`config.DEFAULT_DB`.
 
-### `COURSERESULT_YEARSEM` (constant.py:40)
-```python
-COURSERESULT_YEARSEM = ["1102", "1111", "1112", "1121"]
-```
-Hardcoded semesters for `--result` flag. Does NOT include current semester.
+| Script | What it does |
+|---|---|
+| `backfill_syllabus.py` | Refetches syllabus sections for `target` courses that have none, skipping placeholder pages |
+| `fetch_remain.py` | Reads the enrollment numbers on each `target` course's `subRemainUrl` page into `RESULT`, filed under `remain.semester`; resumable |
+| `import_pe_ge_results.py` | Imports the registrar's PE and general-education result PDFs (`data/course_result/<sem>_pe_ge.pdf`) into `RESULT` |
+| `courseList.py` | `readCourseList(path)` for the reconcile step; run directly it prints the ids in an `.ods` file |
+| `fetchResult.py` | Older JSON output of the same CSVs `--result` reads: writes `./result/<teacher>/<course name>/courseResult/<sem>.json`, no database, no arguments |
 
----
+## Database schemas
 
-## Database Schemas
+From `DB.py`.
 
-### COURSE Table
+### COURSE
+
+One row per course per category it was found under.
+
 ```sql
 COURSE (
-  id TEXT PRIMARY KEY, y TEXT, s TEXT, subNum TEXT, name TEXT, nameEn TEXT,
+  id TEXT NOT NULL, y TEXT, s TEXT, subNum TEXT, name TEXT, nameEn TEXT,
   teacher TEXT, teacherEn TEXT, kind INTEGER, time TEXT, timeEn TEXT,
   lmtKind TEXT, lmtKindEn TEXT, core INTEGER, lang TEXT, langEn TEXT,
-  smtQty INTEGER, classroom TEXT, classroomId TEXT, unit TEXT, unitEn TEXT,
-  dp1 TEXT, dp2 TEXT, dp3 TEXT, point REAL, subRemainUrl TEXT, subSetUrl TEXT,
-  subUnitRuleUrl TEXT, teaExpUrl TEXT, teaSchmUrl TEXT, tranTpe TEXT,
-  tranTpeEn TEXT, info TEXT, infoEn TEXT, note TEXT, noteEn TEXT,
-  syllabus TEXT, objective TEXT
+  smtQty TEXT, classroom TEXT, classroomId TEXT, unit TEXT, unitEn TEXT,
+  dp1 TEXT NOT NULL, dp2 TEXT NOT NULL, dp3 TEXT NOT NULL, point REAL,
+  subRemainUrl TEXT, subSetUrl TEXT, subUnitRuleUrl TEXT, teaExpUrl TEXT,
+  teaSchmUrl TEXT, tranTpe TEXT, tranTpeEn TEXT, info TEXT, infoEn TEXT,
+  note TEXT, noteEn TEXT,
+  syllabus TEXT, objective TEXT, schedule TEXT, evaluation TEXT,
+  textbook TEXT, teaching_approach TEXT, ai_policy TEXT,
+  -- plus detail_* columns added at run time
+  PRIMARY KEY (id, dp1, dp2, dp3)
 )
 ```
 
-### TEACHER Table
+`id` is the 13-character course id: semester (4) + `subNum` (9).
+
+### TEACHER
+
 ```sql
-TEACHER ( id TEXT, name TEXT )
+TEACHER (id TEXT, name TEXT, PRIMARY KEY (id, name))
 ```
 
-### RATE Table
+### RATE
+
 ```sql
-RATE ( courseId TEXT, rowId TEXT, teacherId TEXT, content TEXT, contentEn TEXT )
+RATE (courseId TEXT NOT NULL, rowId TEXT NOT NULL, teacherId TEXT,
+      content TEXT, contentEn TEXT, PRIMARY KEY (courseId, rowId))
 ```
 
-### RESULT Table
+### RESULT
+
 ```sql
-RESULT (
-  courseId TEXT PRIMARY KEY, yearsem TEXT, name TEXT, teacher TEXT,
-  time TEXT, studentLimit INTEGER, studentCount INTEGER, lastEnroll INTEGER
-)
+RESULT (courseId TEXT, yearsem TEXT, name TEXT, teacher TEXT, time TEXT,
+        studentLimit INTEGER, studentCount INTEGER, lastEnroll INTEGER,
+        PRIMARY KEY (courseId))
 ```
 
----
-
-## Important Notes
-
-1. `--fast` only affects `--course` and `--teacher`, NOT `--rate` or `--result`
-2. `COURSERESULT_YEARSEM` is hardcoded in `constant.py:40` and does NOT include the current semester (1142)
-3. `--rate` will crawl **ALL semesters in `allSemesters`** regardless of `--fast` flag
-4. `--teacher` requires valid `.env` credentials for the NCCU tracking system
+`courseId` is `yearsem` plus the 9-character `subNum` (13 characters), so the
+same course number in two semesters does not collide on the primary key.
+`lastEnroll` is `-1` when the CSV leaves it empty.
